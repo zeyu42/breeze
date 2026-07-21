@@ -65,7 +65,7 @@ The built plugin will be at `builds/breeze.xpi`.
 
 ## Requirements
 
-- **Zotero 7 or 8** (tested on Zotero 8.0.3)
+- **Zotero 7, 8, or 9.0**
 - An OpenAI-compatible API key (OpenAI, or any compatible provider)
 
 ## License

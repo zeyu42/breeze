@@ -575,15 +575,19 @@ Zotero.Breeze = {
         // Ensure URL ends properly
         let chatUrl = apiUrl.replace(/\/+$/, '') + '/chat/completions';
 
-        let body = JSON.stringify({
+        let request = {
             model: model,
             messages: [
                 { role: "system", content: systemPrompt },
                 { role: "user", content: userPrompt }
             ],
-            temperature: 0.3,
-            max_tokens: 2000
-        });
+            max_completion_tokens: 2000
+        };
+        if (model.startsWith('gpt-5.6')) {
+            request.reasoning_effort = 'medium';
+            request.max_completion_tokens = 25000;
+        }
+        let body = JSON.stringify(request);
 
         this.log('Calling LLM API: ' + chatUrl);
         this.log('Model: ' + model + ', Prompt length: ' + userPrompt.length + ' chars');
@@ -609,8 +613,16 @@ Zotero.Breeze = {
             throw new Error("Unexpected API response format");
         }
 
-        let result = data.choices[0].message.content.trim();
-        this.log('LLM response received. Length: ' + result.length + ' chars');
+        let choice = data.choices[0];
+        let result = choice.message.content?.trim() || '';
+        let reasoningTokens = data.usage?.completion_tokens_details?.reasoning_tokens || 0;
+        this.log(`LLM response: finish=${choice.finish_reason || 'unknown'}, ` +
+            `completion tokens=${data.usage?.completion_tokens ?? 'unknown'}, ` +
+            `reasoning tokens=${reasoningTokens}, text=${result.length} chars`);
+        if (!result) {
+            throw new Error(`LLM returned no text (finish reason: ${choice.finish_reason || 'unknown'}, ` +
+                `reasoning tokens: ${reasoningTokens})`);
+        }
         return result;
     },
 
