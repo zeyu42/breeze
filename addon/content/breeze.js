@@ -11,9 +11,7 @@ Zotero.Breeze = {
     initialized: false,
     addedElementIDs: [],
     registeredNotifierID: null,
-    filterCache: {},       // { feedURL_hash: { relevant: [guid, …], ts: epoch } }
-    _filterActive: false,  // per-session toggle state
-    _originalRows: null,   // saved itemsView reference when filter is on
+    filterCache: {},
     _statusLog: [],        // array of {ts, message} for the pref pane log
     _lastRequest: null,    // last full LLM request (system + user prompt) for saving
 
@@ -25,7 +23,7 @@ Zotero.Breeze = {
         this.version = version;
         this.rootURI = rootURI;
         this.initialized = true;
-        this.loadCacheFromDisk();
+        this.cacheReady = this.loadCacheFromDisk();
     },
 
     log(msg) {
@@ -124,11 +122,7 @@ Zotero.Breeze = {
             zp._breezeOrigOnCollectionSelected = zp.onCollectionSelected.bind(zp);
             zp.onCollectionSelected = async function (...args) {
                 // Deactivate filter before the collection switch completes
-                if (Zotero.Breeze._filterActive) {
-                    Zotero.Breeze._filterActive = false;
-                    Zotero.Breeze._updateFilterButtonState();
-                    Zotero.Breeze.log('Filter auto-deactivated due to folder switch');
-                }
+                Zotero.Breeze.clearFilter(window);
                 return zp._breezeOrigOnCollectionSelected(...args);
             };
         }
@@ -150,6 +144,7 @@ Zotero.Breeze = {
     },
 
     removeFromWindow(window) {
+        this.clearFilter(window);
         var doc = window.document;
         for (let id of this.addedElementIDs) {
             doc.getElementById(id)?.remove();
@@ -174,17 +169,6 @@ Zotero.Breeze = {
         if (this.registeredNotifierID) {
             Zotero.Notifier.unregisterObserver(this.registeredNotifierID);
             this.registeredNotifierID = null;
-        }
-    },
-
-    _updateFilterButtonState() {
-        let windows = Zotero.getMainWindows();
-        for (let win of windows) {
-            if (!win.ZoteroPane) continue;
-            let btn = win.document.getElementById('breeze-filter-toggle');
-            if (btn) {
-                btn.checked = this._filterActive;
-            }
         }
     },
 
@@ -301,7 +285,7 @@ Zotero.Breeze = {
             this._lastRequest = `=== SYSTEM PROMPT ===\n${systemPrompt}\n\n=== USER PROMPT ===\n${userPrompt}`;
 
             // 7. Call LLM
-            this.log('Sending prompt to LLM (' + (this.getPref('model') || 'gpt-4o-mini') + ')...');
+            this.log('Sending prompt to LLM (' + (this.getPref('model') || 'gpt-6.2-sol') + ')...');
             let summary = await this.callLLM(systemPrompt, userPrompt);
 
             // 8. Save result
@@ -342,175 +326,118 @@ Zotero.Breeze = {
     // ─── Feed Article Filtering ──────────────────────────────────
 
     async toggleFilter(window) {
-        this._filterActive = !this._filterActive;
-        this._updateFilterButtonState();
+        if (window._breezeFilter) return this.clearFilter(window);
 
         let zp = window.ZoteroPane;
-        if (!zp) return;
-
-        let collectionTreeRow = zp.getCollectionTreeRow();
-        if (!this._isFeedContext(collectionTreeRow)) {
-            this._filterActive = false;
-            this._updateFilterButtonState();
+        let row = zp.getCollectionTreeRow();
+        if (!this._isFeedContext(row)) {
             this.showAlert(window, "Breeze filter is only available when viewing an RSS feed.");
             return;
         }
 
-        if (this._filterActive) {
-            await this.applyFilter(window);
-        } else {
-            this.clearFilter(window);
-        }
-    },
+        let controller = new window.AbortController();
+        let { signal } = controller;
+        window._breezeFilter = controller;
+        window.document.getElementById('breeze-filter-toggle').checked = true;
+        try {
+            let interest = this.getPref('researchInterest');
+            if (!interest || !this.getPref('apiKey')) {
+                let key = !interest ? 'breeze-status-no-interest' : 'breeze-status-no-api-key';
+                throw new Error(await this.getL10nString(window, key));
+            }
+            let settings = () => JSON.stringify([this.getPref('researchInterest'),
+                this.getPref('model'), this.getPref('apiUrl')]);
+            let profile = settings();
+            let feeds = row.isFeed?.() ? [Zotero.Feeds.get(row.ref.libraryID)] : Zotero.Feeds.getAll();
+            let relevant = new Set();
+            let pending = [];
+            let updated = {};
+            let encoder = new window.TextEncoder();
+            async function digest(text) {
+                let bytes = await window.crypto.subtle.digest('SHA-256', encoder.encode(text));
+                return window.btoa(String.fromCharCode(...new Uint8Array(bytes)));
+            }
 
-    async applyFilter(window) {
-        let interest = this.getPref('researchInterest');
-        if (!interest) {
-            this._filterActive = false;
-            this._updateFilterButtonState();
-            this.showAlert(window, await this.getL10nString(window, 'breeze-status-no-interest'));
-            return;
-        }
-
-        let apiKey = this.getPref('apiKey');
-        if (!apiKey) {
-            this._filterActive = false;
-            this._updateFilterButtonState();
-            this.showAlert(window, await this.getL10nString(window, 'breeze-status-no-api-key'));
-            return;
-        }
-
-        let zp = window.ZoteroPane;
-        let collectionTreeRow = zp.getCollectionTreeRow();
-
-        // Collect feed items — handle individual feed vs aggregate Feeds view
-        let feedItems = [];
-        let cacheKeyBase = '';
-
-        if (typeof collectionTreeRow.isFeed === 'function' && collectionTreeRow.isFeed()) {
-            // Individual feed
-            let feed = Zotero.Feeds.get(collectionTreeRow.ref.libraryID);
-            if (!feed) return;
-            cacheKeyBase = feed.url;
-            let allItems = await Zotero.Items.getAll(feed.libraryID);
-            feedItems = allItems.filter(item => {
-                try { return item.isFeedItem; } catch (e) { return false; }
-            });
-        } else {
-            // Aggregate "Feeds" view — collect from all feeds
-            cacheKeyBase = 'all_feeds';
-            let feeds = Zotero.Feeds.getAll();
+            await this.cacheReady;
+            let context = await digest(profile);
             for (let feed of feeds) {
-                try {
-                    let allItems = await Zotero.Items.getAll(feed.libraryID);
-                    let items = allItems.filter(item => {
-                        try { return item.isFeedItem; } catch (e) { return false; }
-                    });
-                    feedItems = feedItems.concat(items);
-                } catch (e) {
-                    this.log('Error reading feed: ' + e.message);
+                if (signal.aborted) return;
+                let items = await Zotero.Items.getAll(feed.libraryID);
+                let cached = this.filterCache[feed.libraryID];
+                let entries = {};
+                updated[feed.libraryID] = { context, entries };
+                for (let item of items) {
+                    if (signal.aborted) return;
+                    if (!item.isFeedItem) continue;
+                    let id = item.id;
+                    let title = item.getField('title');
+                    let abstract = item.getField('abstractNote');
+                    if (!title && !abstract) {
+                        relevant.add(id);
+                        continue;
+                    }
+                    let hash = await digest(JSON.stringify([title, abstract]));
+                    let prior = cached?.entries?.[id];
+                    if (cached?.context === context && prior?.hash === hash &&
+                            typeof prior.relevant === 'boolean') {
+                        entries[id] = prior;
+                        if (prior.relevant) relevant.add(id);
+                    } else {
+                        entries[id] = { hash };
+                        pending.push({ id, title, abstract, entry: entries[id] });
+                    }
                 }
             }
-        }
-
-        if (feedItems.length === 0) {
-            this.showAlert(window, "No feed items found.");
-            this._filterActive = false;
-            this._updateFilterButtonState();
-            return;
-        }
-
-        // Build cache key
-        let contentForHash = feedItems.map(item => {
-            try { return item.getField('title'); } catch (e) { return ''; }
-        }).sort().join('|');
-        let cacheKey = cacheKeyBase + '_' + this.simpleHash(contentForHash);
-
-        // Check cache
-        let cached = this.filterCache[cacheKey];
-        if (cached) {
-            this.log("Using cached filter results");
-            this.applyFilterToView(window, cached.relevant, feedItems);
-            return;
-        }
-
-        // Call LLM to filter
-        try {
-            this.showProgressWindow(window, await this.getL10nString(window, 'breeze-status-filtering'));
-
-            let itemDescriptions = feedItems.map(item => {
-                let title = '';
-                let abstract = '';
-                try { title = item.getField('title'); } catch (e) { /* no title */ }
-                try { abstract = item.getField('abstractNote'); } catch (e) { /* no abstract */ }
-                let id = item.id;
-                return { id, title, abstract };
-            }).filter(d => d.title);
-
-            let itemsText = itemDescriptions.map((d, i) => {
-                let entry = `[${d.id}] ${d.title}`;
-                if (d.abstract) entry += `\n   Abstract: ${d.abstract}`;
-                return entry;
-            }).join('\n\n');
 
             let systemPrompt = `You are a research article recommender. Given a researcher's interest profile and a list of articles from a journal RSS feed, determine which articles are relevant to the researcher's interests.\n\nRespond ONLY with a JSON array of article IDs (the numbers in square brackets) that are relevant. Example: [123, 456, 789]\n\nBe inclusive rather than exclusive — if an article is even peripherally related to the researcher's interests, include it.`;
 
-            let userPrompt = `Researcher's Interest Profile:\n${interest}\n\n---\n\nArticles to evaluate:\n${itemsText}\n\n---\n\nReturn ONLY a JSON array of relevant article IDs:`;
-
-            let response = await this.callLLM(systemPrompt, userPrompt);
-
-            // Parse response — extract JSON array
-            let relevantIds;
-            try {
-                // Try to extract JSON array from the response
-                let match = response.match(/\[[\s\S]*?\]/);
-                if (match) {
-                    relevantIds = JSON.parse(match[0]);
-                } else {
-                    throw new Error("No JSON array in response");
+            if (pending.length) {
+                let status = await this.getL10nString(window, 'breeze-status-filtering');
+                if (signal.aborted) return;
+                this.showProgressWindow(window, status);
+            }
+            for (let i = 0; i < pending.length; i += 100) {
+                if (signal.aborted) return;
+                if (settings() !== profile) throw new Error("Settings changed. Please filter again.");
+                let batch = pending.slice(i, i + 100);
+                let itemsText = batch.map(({ id, title, abstract }) =>
+                    `[${id}] ${title}` + (abstract ? `\n   Abstract: ${abstract}` : '')).join('\n\n');
+                let userPrompt = `Researcher's Interest Profile:\n${interest}\n\n---\n\nArticles to evaluate:\n${itemsText}\n\n---\n\nReturn ONLY a JSON array of relevant article IDs:`;
+                let response = await this.callLLM(systemPrompt, userPrompt, signal);
+                if (signal.aborted) return;
+                let ids = JSON.parse(response.replace(/^```(?:json)?\s*|\s*```$/gi, ''));
+                let allowed = new Set(batch.map(item => item.id));
+                if (!Array.isArray(ids) || !ids.every(id => allowed.has(id))) {
+                    throw new Error("Invalid article IDs in model response.");
                 }
-            } catch (e) {
-                this.log("Failed to parse LLM response: " + response);
-                this.showAlert(window, "Error parsing LLM response. Please try again.");
-                this._filterActive = false;
-                this._updateFilterButtonState();
-                return;
+                for (let id of ids) relevant.add(id);
+                for (let item of batch) item.entry.relevant = relevant.has(item.id);
             }
 
-            // Remove old cache entries for this same feed before saving new one
-            for (let key of Object.keys(this.filterCache)) {
-                if (key.startsWith(cacheKeyBase + '_')) {
-                    delete this.filterCache[key];
-                }
-            }
-
-            // Cache results
-            this.filterCache[cacheKey] = {
-                relevant: relevantIds,
-                ts: Date.now()
-            };
-            this.saveCacheToDisk();
-
-            this.applyFilterToView(window, relevantIds, feedItems);
-
+            if (signal.aborted) return;
+            if (settings() !== profile) throw new Error("Settings changed. Please filter again.");
+            if (zp.getCollectionTreeRow() !== row) return this.clearFilter(window);
+            Object.assign(this.filterCache, updated);
+            this.cacheReady = this.saveCacheToDisk();
+            this.applyFilterToView(window, relevant);
         } catch (e) {
+            if (signal.aborted) return;
+            this.clearFilter(window);
             this.log("Error during filtering: " + e.message);
-            this.showAlert(window, "Error: " + e.message);
-            this._filterActive = false;
-            this._updateFilterButtonState();
+            this.showAlert(window, e.message);
         }
     },
 
-    applyFilterToView(window, relevantIds, feedItems) {
+    applyFilterToView(window, relevantSet) {
         let zp = window.ZoteroPane;
         if (!zp || !zp.itemsView) return;
 
-        let relevantSet = new Set(relevantIds.map(id => Number(id)));
         let itemsView = zp.itemsView;
 
         if (itemsView._rows && Array.isArray(itemsView._rows)) {
             // Save original rows BEFORE splicing so we can restore on clear
-            window._breezeOrigRows = [...itemsView._rows];
+            window._breezeFilter.rows = itemsView._rows;
+            window._breezeFilter.original = [...itemsView._rows];
 
             let removedCount = 0;
             for (let i = itemsView._rows.length - 1; i >= 0; i--) {
@@ -525,6 +452,7 @@ Zotero.Breeze = {
             }
 
             // Refresh the virtual tree
+            itemsView.rowProvider?.refreshRowMap();
             itemsView._rowCache = {};
             if (itemsView.tree) {
                 itemsView.tree.invalidate();
@@ -536,19 +464,19 @@ Zotero.Breeze = {
         }
     },
 
-    async clearFilter(window) {
-        let zp = window.ZoteroPane;
-        if (!zp) return;
-
-        this._filterActive = false;
-        this._updateFilterButtonState();
-
-        // Restore saved rows directly — much more reliable than re-selecting
-        // the same collection (which Zotero optimizes away as a no-op)
-        let itemsView = zp.itemsView;
-        if (window._breezeOrigRows && itemsView && itemsView._rows) {
-            itemsView._rows = window._breezeOrigRows;
-            window._breezeOrigRows = null;
+    clearFilter(window) {
+        if (!window._breezeFilter) return;
+        let { rows, original } = window._breezeFilter;
+        window._breezeFilter.abort();
+        window._breezeFilter = null;
+        let button = window.document.getElementById('breeze-filter-toggle');
+        if (button) button.checked = false;
+        let itemsView = window.ZoteroPane?.itemsView;
+        if (original && itemsView?._rows === rows) {
+            // Zotero 10 exposes _rows through a getter without a setter.
+            rows.length = 0;
+            for (let row of original) rows.push(row);
+            itemsView.rowProvider?.refreshRowMap();
             itemsView._rowCache = {};
             if (itemsView.tree) {
                 itemsView.tree.invalidate();
@@ -563,10 +491,10 @@ Zotero.Breeze = {
 
     // ─── LLM API ─────────────────────────────────────────────────
 
-    async callLLM(systemPrompt, userPrompt) {
+    async callLLM(systemPrompt, userPrompt, signal) {
         let apiUrl = this.getPref('apiUrl') || 'https://api.openai.com/v1';
         let apiKey = this.getPref('apiKey');
-        let model = this.getPref('model') || 'gpt-4o-mini';
+        let model = this.getPref('model') || 'gpt-6.2-sol';
 
         if (!apiKey) {
             throw new Error("API key not configured. Set it in Breeze preferences.");
@@ -583,7 +511,7 @@ Zotero.Breeze = {
             ],
             max_completion_tokens: 2000
         };
-        if (model.startsWith('gpt-5.6')) {
+        if (model.startsWith('gpt-5.6') || model.startsWith('gpt-6.2-sol')) {
             request.reasoning_effort = 'medium';
             request.max_completion_tokens = 25000;
         }
@@ -598,6 +526,7 @@ Zotero.Breeze = {
                 'Content-Type': 'application/json',
                 'Authorization': 'Bearer ' + apiKey
             },
+            signal,
             body: body
         });
 
@@ -647,7 +576,8 @@ Zotero.Breeze = {
             let cacheFile = PathUtils.join(dir, 'filter_cache.json');
             if (await IOUtils.exists(cacheFile)) {
                 let content = await IOUtils.readUTF8(cacheFile);
-                this.filterCache = JSON.parse(content);
+                let cache = JSON.parse(content);
+                if (cache.version === 2 && cache.feeds) this.filterCache = cache.feeds;
                 this.log("Loaded filter cache from disk");
             }
         } catch (e) {
@@ -660,7 +590,7 @@ Zotero.Breeze = {
         try {
             let dir = await this.ensureCacheDir();
             let cacheFile = PathUtils.join(dir, 'filter_cache.json');
-            await IOUtils.writeUTF8(cacheFile, JSON.stringify(this.filterCache, null, 2));
+            await IOUtils.writeUTF8(cacheFile, JSON.stringify({ version: 2, feeds: this.filterCache }));
             this.log("Saved filter cache to disk");
         } catch (e) {
             this.log("Error saving cache: " + e.message);
@@ -782,18 +712,6 @@ Zotero.Breeze = {
             this.log('Error building library tree: ' + e.message);
             return 'My Library\n  (unable to read collections)';
         }
-    },
-
-    // ─── Utility ─────────────────────────────────────────────────
-
-    simpleHash(str) {
-        let hash = 0;
-        for (let i = 0; i < str.length; i++) {
-            let chr = str.charCodeAt(i);
-            hash = ((hash << 5) - hash) + chr;
-            hash |= 0; // Convert to 32bit integer
-        }
-        return Math.abs(hash).toString(36);
     }
 };
 

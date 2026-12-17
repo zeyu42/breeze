@@ -14,7 +14,7 @@ A Zotero plugin that uses LLMs to **summarize your research interests** from you
 - Toggle the **Breeze Filter** button when viewing any RSS feed or the aggregate Feeds view
 - Uses your research interest summary to identify relevant articles via LLM
 - Hides irrelevant articles from the feed list
-- Results are cached for fast repeated use
+- Individual feeds and the combined Feeds view share cached decisions. Only new articles and articles with changed titles or abstracts are sent again. Changing the interest summary, model, or API base URL triggers a fresh evaluation.
 - Auto-deactivates when switching folders
 
 ## Installation
@@ -33,7 +33,7 @@ Go to **Zotero → Settings → Breeze** to configure:
 |---------|-------------|---------|
 | API Base URL | OpenAI-compatible API endpoint | `https://api.openai.com/v1` |
 | API Key | Your API key | — |
-| Model | LLM model to use | `gpt-4o-mini` |
+| Model | Model for both tasks (GPT-6.2 Sol uses medium reasoning) | `gpt-6.2-sol` |
 | Title Sampling Rate | % of paper titles to include in prompt | 50% |
 | Abstract Sampling Rate | % of sampled titles to also include abstracts | 30% |
 | Update Schedule | Manual or monthly auto-update | Once (manual) |
@@ -65,7 +65,7 @@ The built plugin will be at `builds/breeze.xpi`.
 
 ## Requirements
 
-- **Zotero 7, 8, or 9.0**
+- **Zotero 7, 8, 9.0, or 10.0**
 - An OpenAI-compatible API key (OpenAI, or any compatible provider)
 
 ## License
